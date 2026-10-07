@@ -60,11 +60,18 @@ class StitchlabIntake:
         self._worker_nice = config.getint("worker_nice", 10)
         self._worker_ionice = config.get("worker_ionice", "idle")
 
+        # Image cores older than beta6 have no settings callback; this file
+        # reaches them through the update manager, so only pass it when the
+        # core knows it.
+        kw: Dict[str, Any] = {}
+        if "query_klippy_settings" in Adapter.__dataclass_fields__:
+            kw["query_klippy_settings"] = self._query_settings
         adapter = Adapter(
             run_cli=self._run_cli,
             query_klippy_macros=self._query_macros,
             is_printing=lambda: self._printing,
             emit_event=self._emit_event,
+            **kw,
         )
         self.core = IntakeCore(cfg, adapter)
         self._printing = False
@@ -195,6 +202,19 @@ class StitchlabIntake:
             if key.startswith("gcode_macro "):
                 macros.add(key[len("gcode_macro "):].upper())
         return macros
+
+    async def _query_settings(self) -> Optional[Dict[str, Any]]:
+        # Klipper's loaded config (stepper_x/y limits and more), or None
+        # when Klippy is not there.
+        if not self.server.is_klippy_connected():
+            return None
+        try:
+            kapi = self.server.lookup_component("klippy_apis")
+            result = await kapi.query_objects({"configfile": ["settings"]})
+        except Exception:  # noqa: BLE001
+            log.exception("intake: settings query failed")
+            return None
+        return ((result or {}).get("configfile") or {}).get("settings")
 
     def _emit_event(self, name: str, payload: dict) -> None:
         # The notification registered in __init__ forwards this event to
