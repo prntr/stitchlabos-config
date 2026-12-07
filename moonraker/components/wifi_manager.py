@@ -46,6 +46,97 @@ WIFI_TYPE = "802-11-wireless"
 # Tried in this order when a password is set; SAE for WPA3-only networks.
 KEY_MGMT_CANDIDATES = ["wpa-psk", "sae"]
 
+# A Wi-Fi password never goes on a command line: argv is readable by every
+# local user in /proc/*/cmdline and ends up in sudo's journal entry. It goes
+# to nmcli's interactive editor on stdin instead (`nmcli connection edit`),
+# which sudoers already allows as /usr/bin/nmcli. The editor echoes what it
+# reads and exits 0 even when saving fails, so its output is checked for
+# the success line and redacted before it is logged or returned.
+SAVED_MARKERS = ("successfully updated", "successfully saved")
+ADDED_UUID = re.compile(r"\(([0-9a-fA-F-]{36})\) successfully added")
+
+
+def psk_is_sendable(password: str) -> bool:
+    """Whether a password can go to nmcli's editor as one line.
+
+    A line break would end the value and turn the rest into editor commands.
+    """
+    return not any(ord(ch) < 0x20 or ord(ch) == 0x7f for ch in password)
+
+
+def psk_editor_script(password: str, settings: list[tuple[str, str]]) -> str:
+    """stdin for `nmcli connection edit` that sets `settings` and the PSK.
+
+    `set` without a value prompts for one and takes the next line as it is;
+    a value on the `set` line loses leading and trailing blanks.
+    """
+    if not password or not psk_is_sendable(password):
+        raise ValueError("password is empty or contains control characters")
+    lines = ["nmcli save-confirmation no"]
+    lines += [f"set {prop} {value}" for prop, value in settings]
+    lines += ["set wifi-sec.psk", password, "save persistent", "quit"]
+    return "\n".join(lines) + "\n"
+
+
+def redact(text: str, secret: str) -> str:
+    for variant in {secret, secret.strip()}:
+        if variant:
+            text = text.replace(variant, "***")
+    return text
+
+
+def editor_error(output: str) -> str | None:
+    """Why an nmcli editor session did not save, or None if it did."""
+    errors = [line.strip() for line in output.splitlines()
+              if line.strip().startswith("Error")]
+    if errors:
+        return errors[0]
+    if not any(marker in output for marker in SAVED_MARKERS):
+        return "nmcli did not confirm saving the connection"
+    return None
+
+
+def settings_args(settings: list[tuple[str, str]]) -> str:
+    """Non-secret profile settings as nmcli arguments."""
+    return " ".join(f"{prop} {shlex.quote(value)}" for prop, value in settings)
+
+
+def split_terse(line: str) -> list[str]:
+    """One line of `nmcli -t` output into fields; `\\:` and `\\\\` unescaped."""
+    fields, cur, chars = [], [], iter(line)
+    for ch in chars:
+        if ch == "\\":
+            cur.append(next(chars, ""))
+        elif ch == ":":
+            fields.append("".join(cur))
+            cur = []
+        else:
+            cur.append(ch)
+    fields.append("".join(cur))
+    return fields
+
+
+def security_of(scan_output: str, ssid: str) -> str:
+    """SECURITY of an SSID in `nmcli -t -f SSID,SECURITY device wifi list`."""
+    for line in scan_output.splitlines():
+        fields = split_terse(line)
+        if len(fields) == 2 and fields[0] == ssid:
+            return fields[1]
+    return ""
+
+
+def key_mgmt_order(security: str) -> list[str]:
+    """Key management to try for a network that advertises `security`.
+
+    A WPA3-only network needs SAE; anything that also offers WPA1/2 is
+    reached with wpa-psk. For a password of 8 to 63 characters wpa-psk is
+    always accepted, so the order decides, not the fallback.
+    """
+    labels = security.split()
+    if "WPA3" in labels and not {"WPA1", "WPA2"} & set(labels):
+        return ["sae", "wpa-psk"]
+    return list(KEY_MGMT_CANDIDATES)
+
 
 def parse_connection_list(output: str) -> list[tuple[str, str]]:
     """`nmcli -t -f UUID,TYPE connection show` into (uuid, type) pairs.
@@ -306,17 +397,51 @@ class WiFiManager:
                 matches.append(uuid)
         return matches
 
-    async def _set_password(self, uuid: str, password: str) -> None:
+    async def _edit_with_psk(self, profile: str, password: str,
+                             settings: list[tuple[str, str]]) -> tuple[bool, str]:
+        """Save `settings` and the PSK on a profile through nmcli's editor.
+
+        `profile` is `uuid <uuid>` or `id <name>`, already quoted. The
+        password travels on stdin only; the returned error is redacted.
+        """
+        try:
+            output = await self.shell_cmd.exec_cmd(
+                f"sudo -n nmcli connection edit {profile}",
+                timeout=30.0,
+                log_complete=False,
+                proc_input=psk_editor_script(password, settings)
+            )
+        except self.shell_cmd.error as e:
+            return False, redact(str(e), password)
+        error = editor_error(output)
+        if error:
+            return False, redact(error, password)
+        return True, ""
+
+    async def _set_password(self, uuid: str, password: str,
+                            key_mgmts: list[str] | None = None,
+                            settings: list[tuple[str, str]] | None = None) -> None:
         last_error = ""
-        for key_mgmt in KEY_MGMT_CANDIDATES:
-            ok, err = await self._try_nmcli_privileged(
-                f"nmcli connection modify uuid {shlex.quote(uuid)} "
-                f"wifi-sec.key-mgmt {key_mgmt} wifi-sec.psk {shlex.quote(password)}"
+        for key_mgmt in key_mgmts or KEY_MGMT_CANDIDATES:
+            ok, err = await self._edit_with_psk(
+                f"uuid {shlex.quote(uuid)}", password,
+                [("wifi-sec.key-mgmt", key_mgmt), *(settings or [])]
             )
             if ok:
                 return
             last_error = err
         raise self.server.error(f"Failed to set the password: {last_error}", 500)
+
+    async def _key_mgmt_for(self, ssid: str) -> list[str]:
+        """Key management order for an SSID, from NetworkManager's scan list."""
+        ok, out = await self._try_nmcli(
+            "nmcli -t -f SSID,SECURITY device wifi list", timeout=10.0)
+        return key_mgmt_order(security_of(out, ssid) if ok else "")
+
+    def _check_password(self, password: str | None) -> None:
+        if password and not psk_is_sendable(password):
+            raise self.server.error(
+                "The password must not contain line breaks or other control characters", 400)
 
     async def _handle_status(self, web_request: WebRequest) -> Dict[str, Any]:
         """Get current WiFi connection status."""
@@ -393,8 +518,10 @@ class WiFiManager:
 
         if not ssid:
             raise self.server.error("SSID is required", 400)
+        self._check_password(password)
 
         async with self._profile_lock:
+            created = None
             try:
                 # A saved profile is activated, never created a second time.
                 uuids = await self._find_wifi_profiles(ssid)
@@ -406,11 +533,25 @@ class WiFiManager:
                         await self._set_password(uuids[0], password)
                     cmd = f"nmcli connection up uuid {shlex.quote(uuids[0])}"
                 elif password:
-                    cmd = (f"nmcli device wifi connect {shlex.quote(ssid)} "
-                           f"password {shlex.quote(password)}")
+                    # `device wifi connect` takes the password only as an
+                    # argument, so the profile is created here, named after
+                    # the SSID as `device wifi connect` names it.
+                    created = await self._add_profile(
+                        ssid, ssid, password, [("connection.autoconnect", "yes")],
+                        await self._key_mgmt_for(ssid))
+                    cmd = f"nmcli connection up uuid {shlex.quote(created)}"
                 else:
                     cmd = f"nmcli device wifi connect {shlex.quote(ssid)}"
-                result = await self._run_nmcli_privileged(cmd, timeout=60.0)
+                try:
+                    result = await self._run_nmcli_privileged(cmd, timeout=60.0)
+                except Exception:
+                    if created:
+                        # A mistyped password must not stay behind as a
+                        # saved network; the next try starts fresh.
+                        await self._try_nmcli_privileged(
+                            f"nmcli connection delete uuid {shlex.quote(created)}",
+                            timeout=10.0)
+                    raise
             except Exception as e:
                 raise self.server.error(f"Failed to connect to {ssid}: {e}", 500)
         logging.info(f"WiFiManager: Connected to {ssid}")
@@ -528,14 +669,15 @@ class WiFiManager:
 
         if not ssid:
             raise self.server.error("SSID is required", 400)
+        self._check_password(password)
 
         # Sanitize SSID for use as connection name
         conn_name = re.sub(r'[^a-zA-Z0-9_-]', '_', ssid)
 
-        autoconnect_args = (
-            f'connection.autoconnect {"yes" if autoconnect else "no"} '
-            f'connection.autoconnect-priority {priority}'
-        )
+        autoconnect_settings = [
+            ("connection.autoconnect", "yes" if autoconnect else "no"),
+            ("connection.autoconnect-priority", str(priority)),
+        ]
         async with self._profile_lock:
             try:
                 # Look up by SSID first: a profile that connect created is
@@ -546,7 +688,8 @@ class WiFiManager:
                     uuid = uuids[0]
                     ok, err = await self._try_nmcli_privileged(
                         f"nmcli connection modify uuid {shlex.quote(uuid)} "
-                        f"wireless.ssid {shlex.quote(ssid)} {autoconnect_args}"
+                        f"wireless.ssid {shlex.quote(ssid)} "
+                        f"{settings_args(autoconnect_settings)}"
                     )
                     if not ok:
                         raise self.server.error(f"Failed to update profile for {ssid}: {err}", 500)
@@ -554,7 +697,7 @@ class WiFiManager:
                         await self._set_password(uuid, password)
                     profile = await self._connection_value(uuid, "connection.id") or conn_name
                 else:
-                    await self._add_profile(conn_name, ssid, password, autoconnect_args)
+                    await self._add_profile(conn_name, ssid, password, autoconnect_settings)
                     profile = conn_name
             except Exception as e:
                 raise self.server.error(f"Failed to add network {ssid}: {e}", 500)
@@ -568,28 +711,41 @@ class WiFiManager:
             "priority": priority
         }
 
-    async def _add_profile(self, conn_name: str, ssid: str,
-                           password: str | None, autoconnect_args: str) -> None:
+    async def _add_profile(self, conn_name: str, ssid: str, password: str | None,
+                           settings: list[tuple[str, str]],
+                           key_mgmts: list[str] | None = None) -> str:
+        """Create a Wi-Fi client profile and return its UUID ('' if unknown)."""
         base = (f"nmcli connection add type wifi con-name {shlex.quote(conn_name)} "
-                f"ssid {shlex.quote(ssid)} {autoconnect_args}")
+                f"ssid {shlex.quote(ssid)}")
         if not password:
-            ok, err = await self._try_nmcli_privileged(base)
+            ok, out = await self._try_nmcli_privileged(f"{base} {settings_args(settings)}")
             if not ok:
-                raise self.server.error(err, 500)
-            return
-        last_error = ""
-        for key_mgmt in KEY_MGMT_CANDIDATES:
-            ok, err = await self._try_nmcli_privileged(
-                f"{base} wifi-sec.key-mgmt {key_mgmt} wifi-sec.psk {shlex.quote(password)}"
-            )
-            if ok:
-                return
-            last_error = err
-            # No profile of this name existed before, so this only removes a
-            # partial one from the failed attempt.
+                raise self.server.error(out, 500)
+            match = ADDED_UUID.search(out)
+            return match.group(1) if match else ""
+        key_mgmts = key_mgmts or KEY_MGMT_CANDIDATES
+        # Created without its secret and with autoconnect off, so that
+        # NetworkManager never tries it before the editor has saved the PSK
+        # together with the requested settings.
+        ok, out = await self._try_nmcli_privileged(
+            f"{base} connection.autoconnect no wifi-sec.key-mgmt {key_mgmts[0]}")
+        if not ok:
+            raise self.server.error(out, 500)
+        match = ADDED_UUID.search(out)
+        if not match:
+            # No profile of this name existed before, so this only removes
+            # the one just added.
             await self._try_nmcli_privileged(
                 f"nmcli connection delete id {shlex.quote(conn_name)}", timeout=10.0)
-        raise self.server.error(last_error, 500)
+            raise self.server.error(f"nmcli did not report the new profile: {out}", 500)
+        uuid = match.group(1)
+        try:
+            await self._set_password(uuid, password, key_mgmts, settings)
+        except Exception:
+            await self._try_nmcli_privileged(
+                f"nmcli connection delete uuid {shlex.quote(uuid)}", timeout=10.0)
+            raise
+        return uuid
 
     async def _handle_set_priority(self, web_request: WebRequest) -> Dict[str, Any]:
         """Set the autoconnect priority for a profile."""
@@ -626,9 +782,11 @@ class WiFiManager:
             if password:
                 if len(password) < 8:
                     raise self.server.error("Password must be at least 8 characters", 400)
-                await self._run_nmcli_privileged(
-                    f'nmcli connection modify "{ap_profile}" wifi-sec.psk "{password}"'
-                )
+                self._check_password(password)
+                ok, err = await self._edit_with_psk(
+                    f"id {shlex.quote(ap_profile)}", password, [])
+                if not ok:
+                    raise self.server.error(f"Failed to set the AP password: {err}", 500)
                 changes.append("password=***")
 
             if ip_address:
