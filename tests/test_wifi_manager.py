@@ -192,6 +192,11 @@ class FakeNetworkManager:
                 raise ShellError(f"unknown connection {args[3:]}")
             self.profiles.pop(uuid, None)
             return ""
+        if args[:3] == ["nmcli", "connection", "modify"]:
+            bad = [a for a in args[4:] if a.startswith("wireless.")]
+            if bad:
+                # nmcli knows 802-11-wireless and its alias wifi, not wireless.
+                raise ShellError(f"Error: invalid or not allowed setting 'wireless': {bad}")
         if args[:3] == ["nmcli", "connection", "modify"] or args[:3] == ["nmcli", "connection", "up"]:
             if self._lookup(args[3:]) is None:
                 raise ShellError(f"unknown connection {args[3:]}")

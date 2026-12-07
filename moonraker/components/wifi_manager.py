@@ -688,7 +688,7 @@ class WiFiManager:
                     uuid = uuids[0]
                     ok, err = await self._try_nmcli_privileged(
                         f"nmcli connection modify uuid {shlex.quote(uuid)} "
-                        f"wireless.ssid {shlex.quote(ssid)} "
+                        f"802-11-wireless.ssid {shlex.quote(ssid)} "
                         f"{settings_args(autoconnect_settings)}"
                     )
                     if not ok:
