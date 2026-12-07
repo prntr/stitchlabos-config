@@ -64,27 +64,91 @@ class ShellError(Exception):
     pass
 
 
+def fake_uuid(n):
+    return f"00000000-0000-4000-8000-{n:012d}"
+
+
+AP_UUID = fake_uuid(0)
+FIRST_UUID = fake_uuid(1)
+
+
+def psk_valid(key_mgmt, psk):
+    """NetworkManager's check on save: WPA-PSK needs 8-63 characters or 64
+    hex digits, SAE any non-empty password."""
+    if key_mgmt == "sae":
+        return bool(psk)
+    return 8 <= len(psk) <= 63 or (len(psk) == 64 and all(c in "0123456789abcdefABCDEF" for c in psk))
+
+
 class FakeNetworkManager:
     """Answers the nmcli commands the component sends. Creating a profile
     yields to the event loop, like the real call, so an unserialised second
-    request can look up profiles in between."""
+    request can look up profiles in between. `connection edit` reads its
+    commands from stdin and echoes them, as nmcli does without a terminal."""
 
     error = ShellError
 
     def __init__(self):
         self.profiles = {
-            "ap-uuid": {"connection.id": "AccessPopup", "802-11-wireless.ssid": "Stitchlab",
-                        "802-11-wireless.mode": "ap"},
+            AP_UUID: {"connection.id": "AccessPopup", "802-11-wireless.ssid": "Stitchlab",
+                      "802-11-wireless.mode": "ap"},
         }
-        self.commands = []
-        self.fail = set()   # command prefixes (joined args) that should fail
+        self.commands = []   # argv of every command, after sudo -n
+        self.raw = []        # every command line as the component built it
+        self.stdin = []      # what each command got on stdin (None for nothing)
+        self.fail = set()    # command prefixes (joined args) that should fail
+        self.scan = ""       # `nmcli -t -f SSID,SECURITY device wifi list`
 
-    def _create(self, name, ssid):
-        uuid = f"uuid-{len(self.profiles)}"
+    def _create(self, name, ssid, extra=None):
+        uuid = fake_uuid(len(self.profiles))
         self.profiles[uuid] = {"connection.id": name, "802-11-wireless.ssid": ssid,
-                               "802-11-wireless.mode": "infrastructure"}
+                               "802-11-wireless.mode": "infrastructure", **(extra or {})}
+        return uuid
 
-    async def exec_cmd(self, cmd, timeout=None, log_complete=True):
+    def _lookup(self, args):
+        """Profile UUID for `uuid <u>`, `id <name>` or a bare name."""
+        if args[0] == "uuid":
+            return args[1] if args[1] in self.profiles or args[1] == FIRST_UUID else None
+        name = args[1] if args[0] == "id" else args[0]
+        return next((u for u, p in self.profiles.items() if p["connection.id"] == name), None)
+
+    def _edit(self, uuid, script):
+        out = ["", "===| nmcli interactive connection editor |===", ""]
+        if uuid is None:
+            raise ShellError("Error: unknown connection")
+        profile = self.profiles.setdefault(uuid, {"connection.id": "StitchlabSRV",
+                                                  "802-11-wireless.mode": "infrastructure"})
+        pending = {}
+        lines = iter(script.splitlines())
+        for line in lines:
+            out.append(f"nmcli> {line}")
+            if line == "set wifi-sec.psk":
+                value = next(lines)
+                out.append(f"Enter 'psk' value: {value}")
+                pending["802-11-wireless-security.psk"] = value
+            elif line.startswith("set "):
+                prop, _, value = line[4:].partition(" ")
+                prop = prop.replace("wifi-sec.", "802-11-wireless-security.")
+                pending[prop] = value.strip()
+            elif line == "save persistent":
+                merged = {**profile, **pending}
+                key_mgmt = merged.get("802-11-wireless-security.key-mgmt", "wpa-psk")
+                if not psk_valid(key_mgmt, merged.get("802-11-wireless-security.psk", "")):
+                    out.append(f"Error: Failed to save '{profile['connection.id']}' ({uuid}) "
+                               "connection: 802-11-wireless-security.psk: property is invalid")
+                else:
+                    profile.update(pending)
+                    out.append(f"Connection '{profile['connection.id']}' ({uuid}) "
+                               "successfully updated.")
+            elif line in ("quit", "nmcli save-confirmation no"):
+                pass
+            else:
+                out.append(f"Error: unknown command: '{line}'")
+        return "\n".join(out)
+
+    async def exec_cmd(self, cmd, timeout=None, log_complete=True, proc_input=None):
+        self.raw.append(cmd)
+        self.stdin.append(proc_input)
         args = shlex.split(cmd)
         if args[:2] == ["sudo", "-n"]:
             args = args[2:]
@@ -96,12 +160,14 @@ class FakeNetworkManager:
             return ""
         if args[0].endswith("/wifi_profiles.sh"):
             return json.dumps({"profiles": [
-                {"name": "StitchlabSRV", "uuid": "uuid-1", "type": "wifi", "ssid": "StitchlabSRV"},
+                {"name": "StitchlabSRV", "uuid": FIRST_UUID, "type": "wifi", "ssid": "StitchlabSRV"},
             ]})
         if args == ["nmcli", "device", "disconnect", "wlan0"]:
             return ""
         if args == ["nmcli", "-t", "-f", "UUID,TYPE", "connection", "show"]:
             return "\n".join(f"{u}:802-11-wireless" for u in self.profiles) + "\n"
+        if args == ["nmcli", "-t", "-f", "SSID,SECURITY", "device", "wifi", "list"]:
+            return self.scan
         if args[:4] == ["nmcli", "-e", "no", "-g"] and args[5:8] == ["connection", "show", "uuid"]:
             return self.profiles[args[8]].get(args[4], "") + "\n"
         if args[:4] == ["nmcli", "device", "wifi", "connect"]:
@@ -110,11 +176,30 @@ class FakeNetworkManager:
             return "Device 'wlan0' successfully activated."
         if args[:4] == ["nmcli", "connection", "add", "type"]:
             await asyncio.sleep(0.01)
-            self._create(args[args.index("con-name") + 1], args[args.index("ssid") + 1])
-            return "Connection successfully added."
+            name = args[args.index("con-name") + 1]
+            extra = {}
+            if "wifi-sec.key-mgmt" in args:
+                extra["802-11-wireless-security.key-mgmt"] = args[args.index("wifi-sec.key-mgmt") + 1]
+            if "connection.autoconnect" in args:
+                extra["connection.autoconnect"] = args[args.index("connection.autoconnect") + 1]
+            uuid = self._create(name, args[args.index("ssid") + 1], extra)
+            return f"Connection '{name}' ({uuid}) successfully added."
+        if args[:3] == ["nmcli", "connection", "edit"]:
+            return self._edit(self._lookup(args[3:]), proc_input or "")
+        if args[:3] == ["nmcli", "connection", "delete"]:
+            uuid = self._lookup(args[3:])
+            if uuid is None:
+                raise ShellError(f"unknown connection {args[3:]}")
+            self.profiles.pop(uuid, None)
+            return ""
+        if args[:3] == ["nmcli", "connection", "modify"]:
+            bad = [a for a in args[4:] if a.startswith("wireless.")]
+            if bad:
+                # nmcli knows 802-11-wireless and its alias wifi, not wireless.
+                raise ShellError(f"Error: invalid or not allowed setting 'wireless': {bad}")
         if args[:3] == ["nmcli", "connection", "modify"] or args[:3] == ["nmcli", "connection", "up"]:
-            if args[3] == "uuid" and args[4] not in self.profiles and args[4] != "uuid-1":
-                raise ShellError(f"unknown connection {args[4]}")
+            if self._lookup(args[3:]) is None:
+                raise ShellError(f"unknown connection {args[3:]}")
             return ""
         raise ShellError(f"unexpected command: {args}")
 
@@ -185,7 +270,7 @@ def test_connect_uses_the_saved_profile_of_an_ssid_with_a_space():
 
     nm = run(flow())
     assert [p["connection.id"] for p in nm.wifi_clients()] == ["My_Net"]
-    assert nm.commands[-1] == ["nmcli", "connection", "up", "uuid", "uuid-1"]
+    assert nm.commands[-1] == ["nmcli", "connection", "up", "uuid", FIRST_UUID]
 
 
 def test_connect_by_profile_name():
@@ -212,15 +297,25 @@ def test_add_again_updates_instead_of_adding():
     assert result["profile"] == "StitchlabSRV"
 
 
-def test_new_network_without_profile_connects_directly():
+def test_new_network_with_password_gets_a_profile_then_connects():
     async def flow():
         mgr, nm = manager()
-        await mgr._handle_connect(FakeRequest(ssid='Cafe "Eck"', password='p"w $x'))
+        await mgr._handle_connect(FakeRequest(ssid='Cafe "Eck"', password='p"w $x and more'))
         return nm
 
     nm = run(flow())
-    assert nm.commands[-1] == ["nmcli", "device", "wifi", "connect", 'Cafe "Eck"',
-                               "password", 'p"w $x']
+    [profile] = nm.wifi_clients()
+    assert profile["connection.id"] == 'Cafe "Eck"'
+    assert profile["802-11-wireless.ssid"] == 'Cafe "Eck"'
+    assert profile["802-11-wireless-security.psk"] == 'p"w $x and more'
+    assert profile["connection.autoconnect"] == "yes"
+    assert nm.commands[-1] == ["nmcli", "connection", "up", "uuid", fake_uuid(1)]
+
+
+def test_new_open_network_connects_directly():
+    mgr, nm = manager()
+    run(mgr._handle_connect(FakeRequest(ssid="Open Cafe")))
+    assert nm.commands[-1] == ["nmcli", "device", "wifi", "connect", "Open Cafe"]
 
 
 def test_connect_never_activates_the_access_point_profile():
@@ -231,6 +326,158 @@ def test_connect_never_activates_the_access_point_profile():
 
     nm = run(flow())
     assert nm.commands[-1][:4] == ["nmcli", "device", "wifi", "connect"]
+
+
+# --- the password never goes on a command line --------------------------------
+
+PW = "  Kl1ngel draht\\$x 'q' \"dq\"  "   # blanks at both ends survive only on stdin
+
+
+def assert_password_only_on_stdin(nm, password=PW):
+    for raw, args in zip(nm.raw, nm.commands):
+        assert password not in raw and password.strip() not in raw
+        assert not any(password.strip() in arg for arg in args)
+    assert any(password in (stdin or "") for stdin in nm.stdin)
+
+
+def test_connect_new_network_keeps_the_password_off_argv():
+    mgr, nm = manager()
+    run(mgr._handle_connect(FakeRequest(ssid="Werkstatt", password=PW)))
+    assert_password_only_on_stdin(nm)
+    [profile] = nm.wifi_clients()
+    assert profile["802-11-wireless-security.psk"] == PW
+
+
+def test_connect_saved_network_keeps_the_password_off_argv():
+    async def flow():
+        mgr, nm = manager()
+        await mgr._handle_add_network(FakeRequest(ssid="Werkstatt"))
+        await mgr._handle_connect(FakeRequest(ssid="Werkstatt", password=PW))
+        return nm
+
+    nm = run(flow())
+    assert_password_only_on_stdin(nm)
+    assert nm.wifi_clients()[0]["802-11-wireless-security.psk"] == PW
+
+
+@pytest.mark.parametrize("saved_before", [False, True])
+def test_add_network_keeps_the_password_off_argv(saved_before):
+    async def flow():
+        mgr, nm = manager()
+        if saved_before:
+            await mgr._handle_add_network(FakeRequest(ssid="Werkstatt"))
+        await mgr._handle_add_network(FakeRequest(
+            ssid="Werkstatt", password=PW, autoconnect=False, priority=7))
+        return nm
+
+    nm = run(flow())
+    assert_password_only_on_stdin(nm)
+    [profile] = nm.wifi_clients()
+    assert profile["802-11-wireless-security.psk"] == PW
+    if not saved_before:
+        # Autoconnect and priority are saved together with the password.
+        assert profile["connection.autoconnect"] == "no"
+        assert profile["connection.autoconnect-priority"] == "7"
+
+
+def test_ap_configure_keeps_the_password_off_argv():
+    mgr, nm = manager()
+    result = run(mgr._handle_ap_configure(FakeRequest(password=PW)))
+    assert result["changes"] == ["password=***"]
+    assert_password_only_on_stdin(nm)
+    assert nm.profiles[AP_UUID]["802-11-wireless-security.psk"] == PW
+    assert nm.commands[-1] == ["nmcli", "connection", "edit", "id", "AccessPopup"]
+
+
+def test_short_password_falls_back_to_sae():
+    mgr, nm = manager()
+    run(mgr._handle_connect(FakeRequest(ssid="Werkstatt", password="kurz")))
+    [profile] = nm.wifi_clients()
+    assert profile["802-11-wireless-security.key-mgmt"] == "sae"
+    assert_password_only_on_stdin(nm, "kurz")
+
+
+def test_wpa3_only_network_is_saved_with_sae():
+    mgr, nm = manager()
+    nm.scan = "Other:WPA2\nCafe\\:Eck:WPA3\n"
+    run(mgr._handle_connect(FakeRequest(ssid="Cafe:Eck", password="longenough")))
+    [profile] = nm.wifi_clients()
+    assert profile["802-11-wireless-security.key-mgmt"] == "sae"
+
+
+def test_failed_save_reports_no_password_and_leaves_no_profile():
+    mgr, nm = manager()
+    nm.fail.add("nmcli connection edit")
+    with pytest.raises(RuntimeError) as err:
+        run(mgr._handle_add_network(FakeRequest(ssid="Werkstatt", password=PW)))
+    assert PW.strip() not in str(err.value)
+    assert nm.wifi_clients() == []
+
+
+def test_editor_error_is_redacted():
+    mgr, nm = manager()
+    # 64 characters that are not hex: invalid for wpa-psk; the profile is AP.
+    bad = "x" * 64
+    with pytest.raises(RuntimeError) as err:
+        run(mgr._handle_ap_configure(FakeRequest(password=bad)))
+    assert "property is invalid" in str(err.value)
+    assert bad not in str(err.value)
+    assert_password_only_on_stdin(nm, bad)
+
+
+def test_failed_connect_removes_the_profile_it_created():
+    mgr, nm = manager()
+    nm.fail.add("nmcli connection up")
+    with pytest.raises(RuntimeError):
+        run(mgr._handle_connect(FakeRequest(ssid="Werkstatt", password=PW)))
+    assert nm.wifi_clients() == []
+
+
+@pytest.mark.parametrize("password", ["line\nbreak123", "nul\x00char123", "tab\there123"])
+def test_password_with_control_characters_is_refused(password):
+    mgr, nm = manager()
+    for handler, params in [(mgr._handle_connect, {"ssid": "Werkstatt"}),
+                            (mgr._handle_add_network, {"ssid": "Werkstatt"}),
+                            (mgr._handle_ap_configure, {})]:
+        with pytest.raises(RuntimeError, match="control characters"):
+            run(handler(FakeRequest(password=password, **params)))
+    assert nm.commands == []
+
+
+def test_psk_editor_script_puts_the_password_on_its_own_line():
+    script = wm.psk_editor_script(PW, [("wifi-sec.key-mgmt", "wpa-psk")])
+    lines = script.split("\n")
+    assert lines[lines.index("set wifi-sec.psk") + 1] == PW
+    assert lines[-3:] == ["save persistent", "quit", ""]
+    with pytest.raises(ValueError):
+        wm.psk_editor_script("two\nlines", [])
+
+
+@pytest.mark.parametrize("output,expected", [
+    ("nmcli> save persistent\nConnection 'a' (u) successfully updated.\nnmcli> quit", None),
+    ("nmcli> save persistent\nError: Failed to save 'a' (u) connection: x\nnmcli> quit",
+     "Error: Failed to save 'a' (u) connection: x"),
+    ("nmcli> quit", "nmcli did not confirm saving the connection"),
+])
+def test_editor_error(output, expected):
+    assert wm.editor_error(output) == expected
+
+
+@pytest.mark.parametrize("security,expected", [
+    ("WPA3", ["sae", "wpa-psk"]),
+    ("WPA2 WPA3", ["wpa-psk", "sae"]),
+    ("WPA1 WPA2", ["wpa-psk", "sae"]),
+    ("", ["wpa-psk", "sae"]),
+])
+def test_key_mgmt_order(security, expected):
+    assert wm.key_mgmt_order(security) == expected
+
+
+def test_security_of_unescapes_terse_output():
+    out = "Net\\:1:WPA2\nback\\\\slash:WPA3\n:WPA2\n"
+    assert wm.security_of(out, "Net:1") == "WPA2"
+    assert wm.security_of(out, "back\\slash") == "WPA3"
+    assert wm.security_of(out, "missing") == ""
 
 
 # --- scripts against a fake nmcli -------------------------------------------
@@ -340,7 +587,7 @@ def test_ap_disable_reconnects_by_uuid_and_restarts_the_timer():
     mgr, nm = manager()
     result = run(mgr._handle_ap_disable(FakeRequest()))
     assert result == {"status": "reconnected", "ssid": "StitchlabSRV"}
-    assert ["nmcli", "connection", "up", "uuid", "uuid-1"] in nm.commands
+    assert ["nmcli", "connection", "up", "uuid", FIRST_UUID] in nm.commands
     assert nm.commands[-1] == START
 
 
